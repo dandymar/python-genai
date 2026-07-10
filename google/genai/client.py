@@ -28,6 +28,8 @@ from .caches import AsyncCaches, Caches
 from .chats import AsyncChats, Chats
 from .file_search_stores import AsyncFileSearchStores, FileSearchStores
 from .files import AsyncFiles, Files
+from .history._config import ChatHistoryConfig
+from .history._manager import ChatHistoryManager
 from .live import AsyncLive
 from .models import AsyncModels, Models
 from .operations import AsyncOperations, Operations
@@ -58,9 +60,14 @@ _agent_experimental_warned = False
 class AsyncClient:
   """Client for making asynchronous (non-blocking) requests."""
 
-  def __init__(self, api_client: BaseApiClient):
+  def __init__(
+      self,
+      api_client: BaseApiClient,
+      chat_history_manager: Optional[ChatHistoryManager] = None,
+  ):
 
     self._api_client = api_client
+    self._chat_history_manager = chat_history_manager
     self._models = AsyncModels(self._api_client)
     self._tunings = AsyncTunings(self._api_client)
     self._caches = AsyncCaches(self._api_client)
@@ -131,7 +138,9 @@ class AsyncClient:
 
   @property
   def chats(self) -> AsyncChats:
-    return AsyncChats(modules=self.models)
+    return AsyncChats(
+        modules=self.models, history_manager=self._chat_history_manager
+    )
 
   @property
   def files(self) -> AsyncFiles:
@@ -285,6 +294,7 @@ class Client:
       location: Optional[str] = None,
       debug_config: Optional[DebugConfig] = None,
       http_options: Optional[Union[HttpOptions, HttpOptionsDict]] = None,
+      chat_history: Optional[ChatHistoryConfig] = None,
   ):
     """Initializes the client.
 
@@ -316,6 +326,10 @@ class Client:
          of the client. This is typically used when running test code.
        http_options (Union[HttpOptions, HttpOptionsDict]): Http options to use
          for the client.
+       chat_history (ChatHistoryConfig): Preview. Enables automatic chat
+         history persistence (e.g. to Cloud Bigtable) for chats created via
+         ``client.chats`` and ``client.aio.chats``. See
+         ``google.genai.history.ChatHistoryConfig``.
     """
 
     self._debug_config = debug_config or DebugConfig()
@@ -348,7 +362,12 @@ class Client:
         http_options=http_options,
     )
 
-    self._aio = AsyncClient(self._api_client)
+    self._chat_history_manager = (
+        ChatHistoryManager(chat_history) if chat_history is not None else None
+    )
+    self._aio = AsyncClient(
+        self._api_client, chat_history_manager=self._chat_history_manager
+    )
     self._models = Models(self._api_client)
     self._tunings = Tunings(self._api_client)
     self._caches = Caches(self._api_client)
@@ -434,7 +453,9 @@ class Client:
 
   @property
   def chats(self) -> Chats:
-    return Chats(modules=self.models)
+    return Chats(
+        modules=self.models, history_manager=self._chat_history_manager
+    )
 
   @property
   def aio(self) -> AsyncClient:

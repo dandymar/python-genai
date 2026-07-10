@@ -21,6 +21,9 @@ from typing import AsyncIterator, Awaitable, Optional, Union, get_args
 from . import _extra_utils
 from . import _transformers as t
 from . import types
+from .history._errors import ChatHistorySetupError
+from .history._manager import ChatHistoryManager, _ChatHistorySession
+from .history._store import ChatMeta
 from .models import AsyncModels, Models
 from .types import Content, ContentOrDict, GenerateContentConfigOrDict, GenerateContentResponse, Part, PartUnionDict
 
@@ -113,9 +116,11 @@ class _BaseChat:
       model: str,
       config: Optional[GenerateContentConfigOrDict] = None,
       history: list[ContentOrDict],
+      history_session: Optional[_ChatHistorySession] = None,
   ):
     self._model = model
     self._config = _extra_utils.get_usage_header(config, usage="chat")
+    self._history_session = history_session
     content_models = []
     for content in history:
       if not isinstance(content, Content):
@@ -169,6 +174,10 @@ class _BaseChat:
     if is_valid:
       self._curated_history.extend(input_contents)
       self._curated_history.extend(output_contents)
+    if self._history_session is not None:
+      self._history_session.on_history_appended(
+          input_contents, output_contents, is_valid
+      )
 
   def get_history(self, curated: bool = False) -> list[Content]:
     """Returns the chat history.
@@ -214,13 +223,22 @@ class Chat(_BaseChat):
       model: str,
       config: Optional[GenerateContentConfigOrDict] = None,
       history: list[ContentOrDict],
+      history_session: Optional[_ChatHistorySession] = None,
   ):
     self._modules = modules
     super().__init__(
         model=model,
         config=config,
         history=history,
+        history_session=history_session,
     )
+
+  @property
+  def id(self) -> Optional[str]:
+    """The persistent chat id, if history persistence is enabled."""
+    if self._history_session is not None:
+      return self._history_session.chat_id
+    return None
 
   def send_message(
       self,
@@ -347,8 +365,22 @@ class Chat(_BaseChat):
 class Chats:
   """A util class to create chat sessions."""
 
-  def __init__(self, modules: Models):
+  def __init__(
+      self,
+      modules: Models,
+      history_manager: Optional[ChatHistoryManager] = None,
+  ):
     self._modules = modules
+    self._history_manager = history_manager
+
+  def _require_history_manager(self) -> ChatHistoryManager:
+    if self._history_manager is None:
+      raise ChatHistorySetupError(
+          'Chat history persistence is not configured. Pass'
+          ' chat_history=ChatHistoryConfig(...) to genai.Client to enable'
+          ' it.'
+      )
+    return self._history_manager
 
   def create(
       self,
@@ -356,6 +388,8 @@ class Chats:
       model: str,
       config: Optional[GenerateContentConfigOrDict] = None,
       history: Optional[list[ContentOrDict]] = None,
+      chat_id: Optional[str] = None,
+      user_id: Optional[str] = None,
   ) -> Chat:
     """Creates a new chat session.
 
@@ -363,16 +397,77 @@ class Chats:
       model: The model to use for the chat.
       config: The configuration to use for the generate content request.
       history: The history to use for the chat.
+      chat_id: Optional id for the persisted chat. Requires chat history
+        persistence to be configured on the client; auto-generated when
+        omitted.
+      user_id: Optional application-level grouping key (e.g. end user or
+        tenant) for the persisted chat. Requires chat history persistence
+        to be configured on the client.
 
     Returns:
       A new chat session.
     """
+    history_session = None
+    if self._history_manager is not None:
+      history_session = self._history_manager.create_session(
+          model=model, config=config, chat_id=chat_id, user_id=user_id
+      )
+    elif chat_id is not None or user_id is not None:
+      self._require_history_manager()
     return Chat(
         modules=self._modules,
         model=model,
         config=config,
         history=history if history else [],
+        history_session=history_session,
     )
+
+  def resume(
+      self,
+      chat_id: str,
+      *,
+      config: Optional[GenerateContentConfigOrDict] = None,
+  ) -> Chat:
+    """Resumes a persisted chat session from the history store.
+
+    Args:
+      chat_id: The id of the persisted chat.
+      config: Optional config override. Defaults to the config recorded
+        when the chat was created, when it was serializable.
+
+    Returns:
+      A live chat session with the stored history loaded.
+    """
+    manager = self._require_history_manager()
+    meta, contents, history_session = manager.load_chat(chat_id)
+    return Chat(
+        modules=self._modules,
+        model=meta.model or '',
+        config=config if config is not None else meta.config,
+        history=contents,  # type: ignore[arg-type]
+        history_session=history_session,
+    )
+
+  def get_history(self, chat_id: str) -> list[Content]:
+    """Returns the stored history of a persisted chat."""
+    return self._require_history_manager().get_history(chat_id)
+
+  def list(self, *, user_id: Optional[str] = None) -> list[ChatMeta]:
+    """Lists persisted chats, newest first, optionally for one user."""
+    return self._require_history_manager().list_chats(user_id=user_id)
+
+  def delete(self, chat_id: str) -> None:
+    """Deletes a persisted chat's history and metadata."""
+    self._require_history_manager().delete_chat(chat_id)
+
+  def flush(self, *, timeout: Optional[float] = None) -> bool:
+    """Blocks until queued history writes are persisted.
+
+    Call before process exit in short-lived environments (e.g. cloud
+    functions) to avoid losing tail writes. Returns True when the queue
+    drained, False on timeout.
+    """
+    return self._require_history_manager().flush(timeout=timeout)
 
 
 class AsyncChat(_BaseChat):
@@ -385,13 +480,22 @@ class AsyncChat(_BaseChat):
       model: str,
       config: Optional[GenerateContentConfigOrDict] = None,
       history: list[ContentOrDict],
+      history_session: Optional[_ChatHistorySession] = None,
   ):
     self._modules = modules
     super().__init__(
         model=model,
         config=config,
         history=history,
+        history_session=history_session,
     )
+
+  @property
+  def id(self) -> Optional[str]:
+    """The persistent chat id, if history persistence is enabled."""
+    if self._history_session is not None:
+      return self._history_session.chat_id
+    return None
 
   async def send_message(
       self,
@@ -520,8 +624,22 @@ class AsyncChat(_BaseChat):
 class AsyncChats:
   """A util class to create async chat sessions."""
 
-  def __init__(self, modules: AsyncModels):
+  def __init__(
+      self,
+      modules: AsyncModels,
+      history_manager: Optional[ChatHistoryManager] = None,
+  ):
     self._modules = modules
+    self._history_manager = history_manager
+
+  def _require_history_manager(self) -> ChatHistoryManager:
+    if self._history_manager is None:
+      raise ChatHistorySetupError(
+          'Chat history persistence is not configured. Pass'
+          ' chat_history=ChatHistoryConfig(...) to genai.Client to enable'
+          ' it.'
+      )
+    return self._history_manager
 
   def create(
       self,
@@ -529,6 +647,8 @@ class AsyncChats:
       model: str,
       config: Optional[GenerateContentConfigOrDict] = None,
       history: Optional[list[ContentOrDict]] = None,
+      chat_id: Optional[str] = None,
+      user_id: Optional[str] = None,
   ) -> AsyncChat:
     """Creates a new chat session.
 
@@ -536,13 +656,76 @@ class AsyncChats:
       model: The model to use for the chat.
       config: The configuration to use for the generate content request.
       history: The history to use for the chat.
+      chat_id: Optional id for the persisted chat. Requires chat history
+        persistence to be configured on the client; auto-generated when
+        omitted.
+      user_id: Optional application-level grouping key (e.g. end user or
+        tenant) for the persisted chat. Requires chat history persistence
+        to be configured on the client.
 
     Returns:
       A new chat session.
     """
+    history_session = None
+    if self._history_manager is not None:
+      history_session = self._history_manager.create_session(
+          model=model, config=config, chat_id=chat_id, user_id=user_id
+      )
+    elif chat_id is not None or user_id is not None:
+      self._require_history_manager()
     return AsyncChat(
         modules=self._modules,
         model=model,
         config=config,
         history=history if history else [],
+        history_session=history_session,
     )
+
+  async def resume(
+      self,
+      chat_id: str,
+      *,
+      config: Optional[GenerateContentConfigOrDict] = None,
+  ) -> AsyncChat:
+    """Resumes a persisted chat session from the history store.
+
+    Args:
+      chat_id: The id of the persisted chat.
+      config: Optional config override. Defaults to the config recorded
+        when the chat was created, when it was serializable.
+
+    Returns:
+      A live chat session with the stored history loaded.
+    """
+    manager = self._require_history_manager()
+    meta, contents, history_session = await manager.load_chat_async(chat_id)
+    return AsyncChat(
+        modules=self._modules,
+        model=meta.model or '',
+        config=config if config is not None else meta.config,
+        history=contents,  # type: ignore[arg-type]
+        history_session=history_session,
+    )
+
+  async def get_history(self, chat_id: str) -> list[Content]:
+    """Returns the stored history of a persisted chat."""
+    return await self._require_history_manager().get_history_async(chat_id)
+
+  async def list(self, *, user_id: Optional[str] = None) -> list[ChatMeta]:
+    """Lists persisted chats, newest first, optionally for one user."""
+    return await self._require_history_manager().list_chats_async(
+        user_id=user_id
+    )
+
+  async def delete(self, chat_id: str) -> None:
+    """Deletes a persisted chat's history and metadata."""
+    await self._require_history_manager().delete_chat_async(chat_id)
+
+  def flush(self, *, timeout: Optional[float] = None) -> bool:
+    """Blocks until queued history writes are persisted.
+
+    Call before process exit in short-lived environments (e.g. cloud
+    functions) to avoid losing tail writes. Returns True when the queue
+    drained, False on timeout.
+    """
+    return self._require_history_manager().flush(timeout=timeout)
