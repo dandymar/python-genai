@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.12.0](https://github.com/googleapis/python-genai/compare/v2.11.0...v2.12.0) (2026-07-10)
+
+
+### Features
+
+* Add max_total_tokens for Interaction. ([a6d8d54](https://github.com/googleapis/python-genai/commit/a6d8d546d5dc14e3be4282e4fd8dbf7b1ef51ad0))
+* Add trigger resource ([0ab9525](https://github.com/googleapis/python-genai/commit/0ab9525157aa04fbed46caa0955486c2a3aad11a))
+
 ## [2.11.0](https://github.com/googleapis/python-genai/compare/v2.10.0...v2.11.0) (2026-07-09)
 
 ### Features
