@@ -74,13 +74,103 @@ All APIs have async twins on `client.aio.chats` (`resume`/`get_history`/`list`/`
 
 ## Known gaps / next steps
 
-- **Emulator + live validation (python-plan Step 7):** `BigtableChatHistoryStore` is tested against a faithful fake but has not yet run against `BIGTABLE_EMULATOR_HOST` or a real instance (needs `gcloud`/Docker locally, then a dev project + IAM). This is the next session's first task.
-- **GCS offload (`blob_bucket`)** for oversized inline media — placeholder marker implemented; upload path not.
-- **Observability counters** (turns_persisted, queue_depth, …) — logging exists; OpenTelemetry wiring deferred.
-- **Latency benchmark** asserting `send_message` overhead ≈ 0 with persistence on — the design is enqueue-only, but the guard test from the plan isn't written yet.
-- **`title` on `ChatMeta`** is stored but nothing sets it (candidate: first-user-message snippet).
-- **Concurrent writers** to one chat id from multiple processes: last-writer-wins per turn index as designed; documented, not mitigated.
-- **Track B items** unchanged from `python-plan.md` §Decisions: hook-seam sign-off, `google.genai.history` namespace, emulator tests in upstream CI, Preview labeling — plus deviations 1–2 above.
+Ordered by priority. Recommended sequence: emulator validation first (fully
+local, de-risks everything else), then flush/lifecycle hardening, then the
+Track B review with the async fail-closed question attached; the remaining
+items slot in behind whichever of those surfaces work.
+
+### 1. The Bigtable store has never touched real Bigtable (highest priority)
+
+The store is tested against a fake `TableAsync` that applies real mutation
+objects and honors real row-range queries, so the key scheme and scan logic
+are genuinely exercised — but a fake cannot catch wire serialization, the
+admin client's actual provisioning behavior, auth flows, app-profile
+handling, timeout/retry behavior under latency, or `bulk_mutate_rows`
+partial-failure semantics (`MutationsExceptionGroup` is never produced by
+the fake). Closing this is a two-step ladder:
+
+1. **Emulator run** (`gcloud beta emulators bigtable` or Docker; the store
+   already honors `BIGTABLE_EMULATOR_HOST`) — needs nothing but a local
+   machine; roughly an hour including fixing whatever it surfaces.
+2. **Live smoke test** against a 1-node dev instance with real IAM —
+   validates provisioning under both admin and least-privilege roles, and
+   allows a Key Visualizer check of row-key distribution.
+
+Until this runs, the Bigtable layer should be treated as "designed and
+unit-verified," not "working."
+
+### 2. Fail-closed mode blocks the event loop in async apps
+
+In `"closed"` mode the hook calls `recorder.flush(timeout=60)` — a
+*thread-blocking* wait — from inside `record_history`, which in the async
+client runs on the application's event loop. There is no deadlock (the
+recorder runs on its own thread, so the write completes), but every other
+coroutine in the app stalls until it does: acceptable for sync apps, wrong
+for async ones. The fix is an async-aware session path that awaits the
+flush, which requires making the `record_history` hook async-capable —
+touching exactly the seam the SDK owners must sign off on. Raise in the
+Track B review together with deviations 1–2 above.
+
+### 3. Durability edges around process exit and partial failure
+
+- **Lifecycle:** the recorder thread is a daemon and nothing public calls
+  `manager.close()`. A process that exits without `chats.flush()` silently
+  loses buffered tail writes. The guide documents `flush()`; the robust fix
+  is wiring the manager into the client's close/`__exit__` story plus a
+  best-effort `atexit` drain.
+- **Retries:** the recorder does not retry; it relies entirely on the
+  Bigtable client's built-in retry policy. Probably sufficient (the client
+  retries idempotent mutations) — verify during emulator/live testing.
+- **Partial batch failure:** if some mutations in a `bulk_mutate_rows`
+  batch land and others fail, the write is reported failed but landed rows
+  persist. Writes are idempotent per row key (same turn index → same key),
+  so a retry converges — but in open mode nothing performs that retry; the
+  turn is dropped and reported. A dead-letter/retry queue is the eventual
+  answer if reliability targets demand it.
+
+### 4. Feature completeness against the design doc
+
+- **GCS offload (`blob_bucket`):** oversized inline media becomes a typed
+  placeholder (mime type, size, sha256) instead of being uploaded to GCS by
+  reference; the config field does not exist yet. Straightforward to add
+  (optional `google-cloud-storage` dep + upload in the serialization path)
+  but introduces another auth/IAM surface — deferred deliberately.
+- **Pagination:** the design doc promised `get_history(page_size=...)`;
+  the implementation reads full histories in one scan and `list()` returns
+  everything. Fine for typical chats, wrong for thousand-turn agent
+  transcripts. The row-key design already supports it (range continuation
+  from the last key) — API-surface work, not schema work.
+- **`ChatMeta.title`:** stored, never set. Cheap win: default to a snippet
+  of the first user message so `list()` results are displayable.
+
+### 5. Observability and the latency guarantee
+
+Logging (`google_genai.history`) and `on_error` exist, but none of the
+design doc's counters (turns_persisted, persist_failures, queue_depth,
+flush_latency) — a production app cannot see a slowly failing store except
+via warnings. Separately, the core promise (≈ 0 added `send_message`
+latency) is true by construction — the hook only enqueues — but the plan's
+benchmark test *asserting* it is unwritten, so a future change could put
+I/O on the hot path undetected. Both items are small.
+
+### 6. Longer-horizon items
+
+- **Golden-file conformance suite (roadmap M0):** not built. The
+  serialization tests are programmatic round-trips, which verify
+  Python↔Python fidelity but do not pin the byte format — and pinned bytes
+  are what keeps future Node/Go/Java ports byte-compatible. Before any
+  second-language port starts, representative conversations with exact
+  serialized bytes must be checked in as goldens.
+- **Concurrent writers** to one chat id remain last-writer-wins per turn
+  index, by design. A real fix (e.g., `check_and_mutate_row` guards) costs
+  a round-trip per turn; only worth it if a concrete use case demands it.
+- **Track B itself:** none of this has been reviewed by the GenAI SDK
+  owners or the Bigtable client team. Open items from `python-plan.md`:
+  hook-seam sign-off, the `google.genai.history` namespace, emulator tests
+  in upstream CI, Preview labeling — plus deviations 1–2 and the async
+  fail-closed question (§2 above). The PR-train split (schema → store →
+  recorder → hooks → docs) exists so reviewers can approve stable parts
+  while debating contentious ones.
 
 ## How to run
 
